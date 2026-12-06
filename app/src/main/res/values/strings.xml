@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Network Alert Hindi</string>
+    <string name="notif_channel">Network monitor</string>
+    <string name="notif_title">Monitoring Wi-Fi &amp; Internet</string>
+    <string name="badge_no_wifi">⚠ वाई-फ़ाई समस्या</string>
+    <string name="title_no_wifi">वाई-फ़ाई (Wi-Fi) कनेक्ट नहीं है</string>
+    <string name="sub_no_wifi">कृपया वाई-फ़ाई या राउटर चेक करें</string>
+    <string name="badge_no_internet">⚠ इंटरनेट समस्या</string>
+    <string name="title_no_internet">इंटरनेट नहीं चल रहा है</string>
+    <string name="sub_no_internet">वाई-फ़ाई जुड़ा है, लेकिन इंटरनेट काम नहीं कर रहा है</string>
+    <string name="footer_hint">इंटरनेट शुरू होते ही यह संदेश अपने-आप हट जाएगा</string>
+</resources>
