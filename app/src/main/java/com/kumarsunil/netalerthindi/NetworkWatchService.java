@@ -4,6 +4,8 @@ import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.Service;
+import android.app.usage.UsageEvents;
+import android.app.usage.UsageStatsManager;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
@@ -37,9 +39,11 @@ public class NetworkWatchService extends Service {
     static final String EXTRA_PREVIEW = "preview";
 
     private static final String CHANNEL = "net_watch";
+    private static final String SETTINGS_PKG = "com.android.tv.settings";
     private static final long GRACE_MS = 8000L;
     private static final long BOOT_GRACE_MS = 14000L;
     private static final long RECHECK_MS = 15000L;
+    private static final long FOREGROUND_POLL_MS = 1500L;
 
     private enum NetState {
         OK,
@@ -51,6 +55,8 @@ public class NetworkWatchService extends Service {
     private ConnectivityManager cm;
     private WifiManager wifi;
     private WindowManager wm;
+    private UsageStatsManager usm;
+    private String lastForegroundPkg = "";
 
     private View overlayView;
     private TextView badgeView;
@@ -62,6 +68,8 @@ public class NetworkWatchService extends Service {
     private NetState pendingState = NetState.OK;
     private NetState shownState = NetState.OK;
     private NetState previewState = null;
+    private boolean showPendingScheduled = false;
+    private boolean foregroundPollScheduled = false;
 
     private final ConnectivityManager.NetworkCallback networkCallback =
             new ConnectivityManager.NetworkCallback() {
@@ -96,12 +104,35 @@ public class NetworkWatchService extends Service {
     private final Runnable showPending = new Runnable() {
         @Override
         public void run() {
+            showPendingScheduled = false;
             if (previewState != null) return;
             NetState current = readCurrentState();
-            if (current == NetState.OK) {
+            if (current == NetState.OK || isSettingsInForeground()) {
                 hideOverlay();
             } else {
                 showOrUpdateOverlay(current);
+            }
+        }
+    };
+
+    private final Runnable foregroundPoll = new Runnable() {
+        @Override
+        public void run() {
+            foregroundPollScheduled = false;
+            if (previewState != null) {
+                if (isSettingsInForeground()) {
+                    hideOverlay();
+                } else if (overlayView == null || overlayView.getParent() == null) {
+                    showOrUpdateOverlay(previewState);
+                }
+                scheduleForegroundPoll();
+                return;
+            }
+            if (pendingState != NetState.OK) {
+                evaluate(false);
+                if (pendingState != NetState.OK) {
+                    scheduleForegroundPoll();
+                }
             }
         }
     };
@@ -123,6 +154,7 @@ public class NetworkWatchService extends Service {
         cm = getSystemService(ConnectivityManager.class);
         wifi = getApplicationContext().getSystemService(WifiManager.class);
         wm = getSystemService(WindowManager.class);
+        usm = getSystemService(UsageStatsManager.class);
 
         if (cm != null) {
             cm.registerDefaultNetworkCallback(networkCallback);
@@ -147,16 +179,19 @@ public class NetworkWatchService extends Service {
             String preview = intent.getStringExtra(EXTRA_PREVIEW);
             if ("no_wifi".equals(preview)) {
                 previewState = NetState.NO_WIFI;
-                handler.removeCallbacks(showPending);
-                showOrUpdateOverlay(NetState.NO_WIFI);
+                cancelShowPending();
+                if (!isSettingsInForeground()) showOrUpdateOverlay(NetState.NO_WIFI);
+                scheduleForegroundPoll();
                 return START_STICKY;
             } else if ("no_internet".equals(preview)) {
                 previewState = NetState.NO_INTERNET;
-                handler.removeCallbacks(showPending);
-                showOrUpdateOverlay(NetState.NO_INTERNET);
+                cancelShowPending();
+                if (!isSettingsInForeground()) showOrUpdateOverlay(NetState.NO_INTERNET);
+                scheduleForegroundPoll();
                 return START_STICKY;
             } else if ("clear".equals(preview)) {
                 previewState = null;
+                cancelForegroundPoll();
                 evaluate(false);
                 return START_STICKY;
             }
@@ -204,27 +239,81 @@ public class NetworkWatchService extends Service {
         return wifiConnected ? NetState.NO_INTERNET : NetState.NO_WIFI;
     }
 
+    private boolean isSettingsInForeground() {
+        if (usm == null) return false;
+        long now = System.currentTimeMillis();
+        try {
+            UsageEvents events = usm.queryEvents(now - 600_000L, now);
+            UsageEvents.Event event = new UsageEvents.Event();
+            String latest = null;
+            while (events != null && events.hasNextEvent()) {
+                events.getNextEvent(event);
+                if (event.getEventType() == UsageEvents.Event.MOVE_TO_FOREGROUND) {
+                    latest = event.getPackageName();
+                }
+            }
+            if (latest != null) lastForegroundPkg = latest;
+        } catch (RuntimeException ignored) {
+            return false;
+        }
+        return SETTINGS_PKG.equals(lastForegroundPkg);
+    }
+
+    private void scheduleShowPending(long delayMs) {
+        handler.removeCallbacks(showPending);
+        showPendingScheduled = true;
+        handler.postDelayed(showPending, delayMs);
+    }
+
+    private void cancelShowPending() {
+        handler.removeCallbacks(showPending);
+        showPendingScheduled = false;
+    }
+
+    private void scheduleForegroundPoll() {
+        if (foregroundPollScheduled) return;
+        foregroundPollScheduled = true;
+        handler.postDelayed(foregroundPoll, FOREGROUND_POLL_MS);
+    }
+
+    private void cancelForegroundPoll() {
+        handler.removeCallbacks(foregroundPoll);
+        foregroundPollScheduled = false;
+    }
+
     private void evaluate(boolean isBoot) {
         if (previewState != null) return;
         NetState current = readCurrentState();
         if (current == NetState.OK) {
             pendingState = NetState.OK;
-            handler.removeCallbacks(showPending);
+            cancelShowPending();
+            cancelForegroundPoll();
             hideOverlay();
             return;
         }
-        if (overlayView != null) {
+        if (isSettingsInForeground()) {
+            pendingState = current;
+            cancelShowPending();
+            hideOverlay();
+            scheduleForegroundPoll();
+            return;
+        }
+        if (overlayView != null && overlayView.getParent() != null) {
             pendingState = current;
             showOrUpdateOverlay(current);
+            scheduleForegroundPoll();
             return;
         }
         if (pendingState == NetState.OK) {
             pendingState = current;
-            long delay = isBoot ? BOOT_GRACE_MS : GRACE_MS;
-            handler.removeCallbacks(showPending);
-            handler.postDelayed(showPending, delay);
+            scheduleShowPending(isBoot ? BOOT_GRACE_MS : GRACE_MS);
+            scheduleForegroundPoll();
         } else {
             pendingState = current;
+            if (!showPendingScheduled) {
+                showOrUpdateOverlay(current);
+            }
+            scheduleForegroundPoll();
         }
     }
 
